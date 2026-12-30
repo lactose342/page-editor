@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { instrumentJavaScript } from '../src/trace/instrumenter';
+import { buildTraceRuntimeScript } from '../src/trace/runtime-script';
 import { TraceStore } from '../src/trace/trace-store';
 import type { TraceEvent } from '../src/types';
 
@@ -269,5 +270,67 @@ describe('Phase 4: JS AST instrumentation', () => {
     expect(store.events.length).toBe(5);
     expect(store.events[0].seq).toBe(4);
     expect(store.throttledTotal).toBe(12);
+  });
+
+  it('skips for-loop counter updates, supports Calls-only mode, and auto-skips oversized files', () => {
+    const loopSrc = 'function sum(n){ let s=0; for(let i=0;i<n;i++){ s+=i; } return s; }';
+    const full = instrumentJavaScript(loopSrc, {
+      fileName: 'loop.js',
+      fileId: 'f1',
+      isModule: false,
+      frameId: 'top',
+      traceWrites: true,
+    });
+    // `i++` in for-header must NOT be wrapped with __LE_T.wp
+    expect(full.code).not.toContain('__LE_T.wp("i"');
+
+    const callsOnly = instrumentJavaScript(loopSrc, {
+      fileName: 'loop.js',
+      fileId: 'f1',
+      isModule: false,
+      frameId: 'top',
+      traceWrites: false,
+    });
+    expect(callsOnly.code).toContain('__LE_T.en("sum"');
+    expect(callsOnly.code).not.toContain('__LE_T.wr(');
+
+    const huge = 'const x = 1;\n'.repeat(15000);
+    const skipped = instrumentJavaScript(huge, {
+      fileName: 'vendor.js',
+      fileId: 'f9',
+      isModule: false,
+      frameId: 'top',
+    });
+    expect(skipped.code).toBe(huge);
+    expect(skipped.warning).toContain('auto-skipped');
+  });
+
+  it('runtime safeSer handles huge TypedArrays and hot loops without freezing', () => {
+    const scriptTag = buildTraceRuntimeScript('top');
+    const innerCode = scriptTag.replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '');
+
+    // Run runtime script cleanly in a fresh globalThis.__LE_T slot
+    delete (globalThis as Record<string, unknown>).__LE_T;
+    new Function(innerCode)();
+    const runtime = (globalThis as Record<string, any>).__LE_T;
+    expect(runtime).toBeDefined();
+
+    const t0 = performance.now();
+    const bigBuf = new Uint8Array(200_000);
+    const serBuf = runtime._safeSer(bigBuf, 0);
+    expect(serBuf).toBe('Uint8Array(200000B)');
+
+    const circ: Record<string, unknown> = { a: 1 };
+    circ.self = circ;
+    expect(runtime._safeSer(circ, 0)).toContain('[Circular]');
+
+    // Simulate a 20,000-iteration hot loop with huge objects — must finish almost instantaneously
+    for (let i = 0; i < 20_000; i++) {
+      runtime.wr('buf', 'hot.js', 'f1', 1, bigBuf, bigBuf);
+    }
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(200);
+
+    delete (globalThis as Record<string, unknown>).__LE_T;
   });
 });

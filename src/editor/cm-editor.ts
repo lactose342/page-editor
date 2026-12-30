@@ -148,6 +148,7 @@ export interface CodeEditorOptions {
   shadowRoot: ShadowRoot;
   onChange: (value: string) => void;
   onRunShortcut?: () => void;
+  onGlobalSearchShortcut?: () => void;
 }
 
 export class CodeEditor {
@@ -158,24 +159,35 @@ export class CodeEditor {
   private lineWrapping = false;
 
   constructor(options: CodeEditorOptions) {
-    const runKeymap = options.onRunShortcut
-      ? keymap.of([
-          {
-            key: 'Mod-Enter',
-            run: () => {
-              options.onRunShortcut?.();
-              return true;
-            },
+    const extraKeys = [];
+    if (options.onRunShortcut) {
+      extraKeys.push(
+        {
+          key: 'Mod-Enter',
+          run: () => {
+            options.onRunShortcut?.();
+            return true;
           },
-          {
-            key: 'Mod-s',
-            run: () => {
-              options.onRunShortcut?.();
-              return true;
-            },
+        },
+        {
+          key: 'Mod-s',
+          run: () => {
+            options.onRunShortcut?.();
+            return true;
           },
-        ])
-      : [];
+        },
+      );
+    }
+    if (options.onGlobalSearchShortcut) {
+      extraKeys.push({
+        key: 'Mod-Shift-f',
+        run: () => {
+          options.onGlobalSearchShortcut?.();
+          return true;
+        },
+      });
+    }
+    const runKeymap = extraKeys.length > 0 ? keymap.of(extraKeys) : [];
 
     const state = EditorState.create({
       doc: '',
@@ -282,6 +294,19 @@ export class CodeEditor {
     this.view.dispatch({
       selection: { anchor: line.from },
       effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
+    });
+    this.view.focus();
+  }
+
+  public goToMatch(lineNumber: number, col: number, length: number): void {
+    const doc = this.view.state.doc;
+    const clamped = Math.max(1, Math.min(lineNumber, doc.lines));
+    const line = doc.line(clamped);
+    const from = Math.min(line.to, line.from + Math.max(0, col));
+    const to = Math.min(line.to, from + Math.max(0, length));
+    this.view.dispatch({
+      selection: { anchor: from, head: to },
+      effects: EditorView.scrollIntoView(from, { y: 'center' }),
     });
     this.view.focus();
   }

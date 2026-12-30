@@ -8,6 +8,10 @@ type AstNode = Record<string, any> & {
   loc?: { start: { line: number; column: number } };
 };
 
+const MAX_INSTRUMENT_CHARS = 120_000;
+const MAX_AST_NODES = 12_000;
+const MAX_TRANSFORM_MS = 300;
+
 const SUPPORTED_MEMBER_ASSIGN_OPS = new Set([
   '=',
   '+=',
@@ -91,7 +95,6 @@ function extractPatternIdentifiers(pattern: AstNode, out: string[] = []): string
 }
 
 function buildSafePrevExpr(varName: string): AstNode {
-  // typeof x < "u" ? x : void 0  (never throws ReferenceError on undeclared globals)
   return {
     type: 'ConditionalExpression',
     test: {
@@ -152,17 +155,28 @@ export interface InstrumentMeta {
   fileId: string;
   isModule: boolean;
   frameId: FrameId;
+  traceWrites?: boolean;
 }
 
 /**
  * Instruments JavaScript / ES Module source code via acorn + astring.
- * - Tracks function calls (declarations, expressions, arrows, class methods, async, generators)
- * - Tracks variable declarations, assignments, updates, and member property mutations
- * - Preserves `await`, `yield`, ES module imports/exports, `this`, `super()`, and postfix semantics
- * - On parse/transform failure, skips instrumentation and returns original code with a warning
+ * Anti-freeze guards:
+ * - Skips oversized files (>120 KB), excessive AST complexity (>12,000 nodes), or slow transforms (>300 ms).
+ * - Skips `for (...; ...; update)` loop-counter updates to avoid hot-loop overhead.
+ * - Supports `traceWrites: false` (Calls-only lightweight mode).
  */
 export function instrumentJavaScript(code: string, meta: InstrumentMeta): InstrumentResult {
   if (!code.trim()) return { code };
+
+  if (code.length > MAX_INSTRUMENT_CHARS) {
+    return {
+      code,
+      warning: `Trace auto-skipped for ${meta.fileName} (${Math.round(code.length / 1024)}KB > ${Math.round(MAX_INSTRUMENT_CHARS / 1024)}KB limit to prevent freeze)`,
+    };
+  }
+
+  const traceWrites = meta.traceWrites !== false;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   let ast: AstNode;
   try {
@@ -180,7 +194,21 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
   }
 
   let uid = 0;
+  let visitedNodes = 0;
   const nextUid = () => ++uid;
+
+  function checkBudget(): void {
+    visitedNodes++;
+    if (visitedNodes > MAX_AST_NODES) {
+      throw new Error(`AST complexity limit exceeded (${MAX_AST_NODES} nodes)`);
+    }
+    if ((visitedNodes & 511) === 0) {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - startedAt > MAX_TRANSFORM_MS) {
+        throw new Error(`AST transform time budget exceeded (${MAX_TRANSFORM_MS}ms)`);
+      }
+    }
+  }
 
   function transformStatementList(stmts: AstNode[], retVarName: string | null): AstNode[] {
     const out: AstNode[] = [];
@@ -188,8 +216,7 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
       const transformed = transformNode(stmt, retVarName, null);
       out.push(transformed);
 
-      // Emit write events immediately after top-level / block VariableDeclarations with initializers
-      if (stmt.type === 'VariableDeclaration') {
+      if (traceWrites && stmt.type === 'VariableDeclaration') {
         const line = lineOf(stmt);
         for (const decl of stmt.declarations || []) {
           if (!decl.init) continue;
@@ -227,10 +254,8 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
     const errVar = `__le_e${idNum}`;
     const isGenerator = Boolean(fnNode.generator);
 
-    // Ensure BlockStatement body (convert concise arrow function `x => expr` to `{ return expr; }`)
     let bodyStmts: AstNode[];
     if (fnNode.body.type === 'BlockStatement') {
-      // Capture return value for non-generator, non-constructor functions
       const activeRetVar = isGenerator || isConstructor ? null : retVar;
       bodyStmts = transformStatementList(fnNode.body.body, activeRetVar);
     } else {
@@ -251,7 +276,6 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
       ];
     }
 
-    // Transform default parameter expressions safely
     if (Array.isArray(fnNode.params)) {
       fnNode.params = fnNode.params.map((p: AstNode) => {
         if (p.type === 'AssignmentPattern') {
@@ -333,6 +357,7 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
     inferredName: string | null,
   ): any {
     if (!node || typeof node !== 'object') return node;
+    checkBudget();
 
     switch (node.type) {
       case 'Program':
@@ -346,6 +371,12 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
       case 'SwitchCase':
         if (node.test) node.test = transformNode(node.test, retVarName, null);
         node.consequent = transformStatementList(node.consequent, retVarName);
+        return node;
+
+      case 'ForStatement':
+        // Skip instrumenting `init` and `update` (e.g. `i++`) to keep tight loops fast and clean
+        if (node.test) node.test = transformNode(node.test, retVarName, null);
+        if (node.body) node.body = transformNode(node.body, retVarName, null);
         return node;
 
       case 'FunctionDeclaration':
@@ -429,6 +460,14 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
 
         node.right = transformNode(node.right, retVarName, nameHint);
 
+        if (!traceWrites) {
+          if (lhs.type === 'MemberExpression') {
+            lhs.object = transformNode(lhs.object, retVarName, null);
+            if (lhs.computed) lhs.property = transformNode(lhs.property, retVarName, null);
+          }
+          return node;
+        }
+
         if (lhs.type === 'Identifier' && !lhs.name.startsWith('__le_')) {
           return traceCall('wr', [
             lit(lhs.name),
@@ -462,6 +501,7 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
       }
 
       case 'UpdateExpression': {
+        if (!traceWrites) return node;
         const line = lineOf(node);
         const arg = node.argument;
         if (arg.type === 'Identifier' && !arg.name.startsWith('__le_')) {
@@ -475,7 +515,6 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
               node,
             ]);
           }
-          // Postfix `x++`: evaluate prev, then x++ (return value), then new x
           return traceCall('wp', [
             lit(arg.name),
             lit(meta.fileName),
@@ -524,7 +563,6 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
         return node;
 
       default: {
-        // Generic recursive traversal over child AST properties
         for (const key of Object.keys(node)) {
           if (key === 'type' || key === 'loc' || key === 'start' || key === 'end') continue;
           const val = node[key];
@@ -550,7 +588,7 @@ export function instrumentJavaScript(code: string, meta: InstrumentMeta): Instru
   } catch (err) {
     return {
       code,
-      warning: `Trace instrumentation failed for ${meta.fileName}: ${err instanceof Error ? err.message : String(err)}`,
+      warning: `Trace auto-skipped for ${meta.fileName}: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }

@@ -2,6 +2,7 @@ import { MESSAGE_CHANNEL, RUNTIME_CONFIG, STYLE_ID_ATTR } from '../config';
 import { compileTarget, type CompileOptions } from '../core/compiler';
 import { extractTargetState } from '../core/extractor';
 import { scanPageTargets, type ScanResult } from '../core/scanner';
+import { replaceAllInText, type SearchMatch, type SearchOptions } from '../core/search-engine';
 import { EditorStore } from '../core/store';
 import { buildDirectoryTree } from '../core/tree-builder';
 import { CodeEditor } from '../editor/cm-editor';
@@ -10,10 +11,12 @@ import type {
   FrameId,
   HostElement,
   RuntimeErrorEntry,
+  TargetState,
   TraceEvent,
   ViewMode,
 } from '../types';
 import { showConfirmModal } from './modal';
+import { SearchPanelView } from './search-panel';
 import { SidebarTreeView } from './sidebar-tree';
 import { EDITOR_STYLES } from './styles';
 
@@ -21,9 +24,10 @@ export interface TraceIntegration {
   panelElement: HTMLElement;
   buildRuntimeScript: (frameId: FrameId) => string;
   instrumentScript: NonNullable<CompileOptions['instrumentScript']>;
-  ingestEvents: (events: TraceEvent[], throttledCount: number) => void;
+  ingestEvents: (events: TraceEvent[], throttledCount: number, capped?: boolean) => void;
   clearEvents: () => void;
   setActiveTraceEnabled: (enabled: boolean) => void;
+  setVisible: (visible: boolean) => void;
   onJumpToLocation?: (cb: (fileName: string, line: number, fileId?: string, frameId?: FrameId) => void) => void;
 }
 
@@ -66,6 +70,7 @@ export class LiveEditorApp {
   private readonly accessoryBar: HTMLElement;
   private readonly codeEditor: CodeEditor;
   private readonly sidebar: SidebarTreeView;
+  private readonly searchPanel: SearchPanelView;
 
   private readonly chkEnabled: HTMLInputElement;
   private readonly lblEnabled: HTMLLabelElement;
@@ -75,13 +80,15 @@ export class LiveEditorApp {
   private readonly lblTraceFile: HTMLLabelElement;
   private readonly chkAutoFmt: HTMLInputElement;
   private readonly btnView: HTMLButtonElement;
+  private readonly btnSearchMode: HTMLButtonElement;
   private readonly btnTraceMode: HTMLButtonElement;
   private readonly btnKeysBar: HTMLButtonElement;
   private readonly resetMenuPop: HTMLElement;
 
   private viewMode: ViewMode = 'split';
   private panelHidden = false;
-  private showingTraceView = false;
+  private activePanel: 'code' | 'search' | 'trace' = 'code';
+  private traceWrites = true;
   private showAccessoryBar = false;
   private debounceTimer: number | null = null;
   private runtimeErrors: RuntimeErrorEntry[] = [];
@@ -158,6 +165,13 @@ export class LiveEditorApp {
     btnRun.title = 'Recompile Preview (Ctrl+Enter)';
     btnRun.onclick = () => this.compileAndRenderPreview();
 
+    this.btnSearchMode = document.createElement('button');
+    this.btnSearchMode.type = 'button';
+    this.btnSearchMode.className = 'le-btn';
+    this.btnSearchMode.textContent = 'Search';
+    this.btnSearchMode.title = 'Search & Replace across all files (Ctrl+Shift+F)';
+    this.btnSearchMode.onclick = () => this.toggleWorkspacePanel('search');
+
     this.btnTraceMode = document.createElement('button');
     this.btnTraceMode.type = 'button';
     this.btnTraceMode.className = 'le-btn';
@@ -166,7 +180,7 @@ export class LiveEditorApp {
     if (!this.traceIntegration) {
       this.btnTraceMode.style.display = 'none';
     }
-    this.btnTraceMode.onclick = () => this.toggleTraceView();
+    this.btnTraceMode.onclick = () => this.toggleWorkspacePanel('trace');
 
     this.btnView = document.createElement('button');
     this.btnView.type = 'button';
@@ -209,6 +223,7 @@ export class LiveEditorApp {
       btnTree,
       this.targetSelect,
       btnRun,
+      this.btnSearchMode,
       this.btnTraceMode,
       this.btnView,
       menuWrap,
@@ -356,9 +371,17 @@ export class LiveEditorApp {
       shadowRoot: this.shadow,
       onChange: (value) => this.onCodeChanged(value),
       onRunShortcut: () => this.compileAndRenderPreview(),
+      onGlobalSearchShortcut: () => this.setWorkspacePanel('search'),
     });
 
-    workspaceView.appendChild(this.cmHost);
+    this.searchPanel = new SearchPanelView({
+      getSearchTargets: (allFrames) => this.getSearchTargets(allFrames),
+      onJumpToMatch: (match) => void this.jumpToSearchMatch(match),
+      onReplaceAll: (query, replacement, opts, allFrames) =>
+        this.replaceAcrossFiles(query, replacement, opts, allFrames),
+    });
+
+    workspaceView.append(this.cmHost, this.searchPanel.element);
     if (this.traceIntegration) {
       workspaceView.appendChild(this.traceIntegration.panelElement);
       this.traceIntegration.onJumpToLocation?.((fileName, line, fileId, frameId) => {
@@ -459,7 +482,8 @@ export class LiveEditorApp {
       } else if (data.type === 'trace-batch' && this.traceIntegration) {
         const events = Array.isArray(data.events) ? (data.events as TraceEvent[]) : [];
         const throttled = Number(data.throttled || 0);
-        this.traceIntegration.ingestEvents(events, throttled);
+        const capped = Boolean(data.capped);
+        this.traceIntegration.ingestEvents(events, throttled, capped);
       }
     };
     window.addEventListener('message', this.onWindowMessage);
@@ -557,9 +581,8 @@ export class LiveEditorApp {
     const file = this.store.setActiveFile(fileId);
     if (!file) return;
 
-    if (this.showingTraceView) {
-      this.showingTraceView = false;
-      this.syncTraceViewVisibility();
+    if (this.activePanel !== 'code') {
+      this.setWorkspacePanel('code');
     }
 
     this.codeEditor.setDocument(file.content, file.kind);
@@ -750,6 +773,7 @@ export class LiveEditorApp {
     this.clearErrors();
     const compiled = compileTarget(this.store.activeTargetId, this.store, {
       traceEnabled: this.store.traceEnabled,
+      traceWrites: this.traceWrites,
       buildTraceRuntime: this.traceIntegration?.buildRuntimeScript,
       instrumentScript: this.traceIntegration?.instrumentScript,
     });
@@ -761,27 +785,39 @@ export class LiveEditorApp {
     this.previewFrame.srcdoc = compiled.html;
   }
 
-  private toggleTraceView(): void {
-    if (!this.traceIntegration) return;
-    this.showingTraceView = !this.showingTraceView;
-    this.syncTraceViewVisibility();
+  private toggleWorkspacePanel(panel: 'search' | 'trace'): void {
+    if (panel === 'trace' && !this.traceIntegration) return;
+    this.setWorkspacePanel(this.activePanel === panel ? 'code' : panel);
+  }
+
+  private setWorkspacePanel(panel: 'code' | 'search' | 'trace'): void {
+    this.activePanel = panel;
+    this.cmHost.classList.toggle('is-hidden', panel !== 'code');
+    this.searchPanel.setVisible(panel === 'search');
+    this.traceIntegration?.setVisible(panel === 'trace');
+    this.btnSearchMode.classList.toggle('le-btn-active', panel === 'search');
+    this.btnTraceMode.classList.toggle('le-btn-active', panel === 'trace');
+    this.syncAccessoryBarVisibility();
   }
 
   public setTraceCaptureEnabled(enabled: boolean): void {
     if (this.store.traceEnabled === enabled) return;
     this.store.traceEnabled = enabled;
+    if (enabled) {
+      this.traceIntegration?.clearEvents();
+    }
     this.traceIntegration?.setActiveTraceEnabled(enabled);
     this.btnTraceMode.textContent = enabled ? 'Trace ●' : 'Trace';
     this.compileAndRenderPreview();
   }
 
-  private syncTraceViewVisibility(): void {
-    this.cmHost.classList.toggle('is-hidden', this.showingTraceView);
-    if (this.traceIntegration) {
-      this.traceIntegration.panelElement.classList.toggle('is-visible', this.showingTraceView);
+  public setTraceWritesEnabled(traceWrites: boolean): void {
+    if (this.traceWrites === traceWrites) return;
+    this.traceWrites = traceWrites;
+    if (this.store.traceEnabled) {
+      this.traceIntegration?.clearEvents();
+      this.compileAndRenderPreview();
     }
-    this.btnTraceMode.classList.toggle('le-btn-active', this.showingTraceView);
-    this.syncAccessoryBarVisibility();
   }
 
   private toggleAccessoryBar(): void {
@@ -790,9 +826,75 @@ export class LiveEditorApp {
   }
 
   private syncAccessoryBarVisibility(): void {
-    const visible = this.showAccessoryBar && !this.showingTraceView;
+    const visible = this.showAccessoryBar && this.activePanel === 'code';
     this.accessoryBar.classList.toggle('is-visible', visible);
     this.btnKeysBar.classList.toggle('le-btn-active', this.showAccessoryBar);
+  }
+
+  private getSearchTargets(allFrames: boolean): TargetState[] {
+    if (allFrames) {
+      return Array.from(this.store.targets.values());
+    }
+    const cur = this.store.getTargetState();
+    return cur ? [cur] : [];
+  }
+
+  private async jumpToSearchMatch(match: SearchMatch): Promise<void> {
+    if (match.frameId !== this.store.activeTargetId && this.store.descriptors.has(match.frameId)) {
+      await this.switchTarget(match.frameId);
+    }
+    this.openFile(match.fileId);
+    this.codeEditor.goToMatch(match.line, match.col, match.length);
+  }
+
+  private async replaceAcrossFiles(
+    query: string,
+    replacement: string,
+    options: SearchOptions,
+    allFrames: boolean,
+  ): Promise<number> {
+    const targets = this.getSearchTargets(allFrames);
+    let totalCount = 0;
+    let affectedFiles = 0;
+    const plan: Array<{ targetId: FrameId; fileId: string; nextContent: string }> = [];
+
+    for (const target of targets) {
+      for (const file of target.files) {
+        const res = replaceAllInText(file.content, query, replacement, options);
+        if (res.error) {
+          this.pushError(target.id, `Replace error: ${res.error}`);
+          return 0;
+        }
+        if (res.count > 0) {
+          totalCount += res.count;
+          affectedFiles++;
+          plan.push({ targetId: target.id, fileId: file.id, nextContent: res.nextContent });
+        }
+      }
+    }
+
+    if (totalCount === 0) return 0;
+
+    const confirm = await showConfirmModal(this.shell, {
+      title: 'Replace Across Files',
+      message: `Replace ${totalCount} occurrence${totalCount === 1 ? '' : 's'} across ${affectedFiles} file${affectedFiles === 1 ? '' : 's'}?`,
+      confirmLabel: 'Replace All',
+    });
+    if (confirm !== 'confirm') return 0;
+
+    for (const item of plan) {
+      this.store.updateFileContent(item.fileId, item.nextContent, item.targetId);
+    }
+
+    const active = this.store.getActiveFile();
+    if (active) {
+      this.codeEditor.replaceContent(active.content);
+    }
+    this.renderTabs();
+    this.renderTree();
+    this.refreshTargetLabels();
+    this.compileAndRenderPreview();
+    return totalCount;
   }
 
   private async jumpToSourceLocation(

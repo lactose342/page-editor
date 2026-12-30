@@ -22,15 +22,19 @@ function bootstrap(): void {
     onToggleCapture: (enabled) => {
       app?.setTraceCaptureEnabled(enabled);
     },
+    onToggleTraceWrites: (traceWrites) => {
+      app?.setTraceWritesEnabled(traceWrites);
+    },
   });
 
   app = new LiveEditorApp(host, shadow, cleanup, {
     panelElement: tracePanel.element,
     buildRuntimeScript: buildTraceRuntimeScript,
     instrumentScript: instrumentJavaScript,
-    ingestEvents: (events, throttled) => tracePanel.ingest(events, throttled),
+    ingestEvents: (events, throttled, capped) => tracePanel.ingest(events, throttled, capped),
     clearEvents: () => tracePanel.clear(),
     setActiveTraceEnabled: (enabled) => tracePanel.setCaptureEnabled(enabled),
+    setVisible: (visible) => tracePanel.setVisible(visible),
     onJumpToLocation: (cb) => tracePanel.setOnJumpToLocation(cb),
   });
 }

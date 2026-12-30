@@ -11,8 +11,10 @@ export class SidebarTreeView {
   public readonly element: HTMLElement;
   public readonly backdrop: HTMLElement;
   private readonly listContainer: HTMLElement;
+  private readonly filterInput: HTMLInputElement;
   private readonly collapsedIds = new Set<string>();
   private readonly callbacks: SidebarTreeCallbacks;
+  private filterQuery = '';
   private isOpen = false;
 
   constructor(callbacks: SidebarTreeCallbacks) {
@@ -36,6 +38,18 @@ export class SidebarTreeView {
     closeBtn.title = 'Close Explorer';
     closeBtn.onclick = () => this.setOpen(false);
     head.append(title, closeBtn);
+
+    const filterWrap = document.createElement('div');
+    filterWrap.className = 'le-tree-filter-wrap';
+    this.filterInput = document.createElement('input');
+    this.filterInput.type = 'search';
+    this.filterInput.className = 'le-tree-filter';
+    this.filterInput.placeholder = 'Filter files...';
+    this.filterInput.oninput = () => {
+      this.filterQuery = this.filterInput.value.trim().toLowerCase();
+      this.element.dispatchEvent(new CustomEvent('le-tree-redraw'));
+    };
+    filterWrap.appendChild(this.filterInput);
 
     this.listContainer = document.createElement('div');
     this.listContainer.className = 'le-tree-scroll';
@@ -63,7 +77,7 @@ export class SidebarTreeView {
     row.append(addCssBtn, addJsBtn);
     footer.append(row);
 
-    this.element.append(head, this.listContainer, footer);
+    this.element.append(head, filterWrap, this.listContainer, footer);
   }
 
   public setOpen(open: boolean): void {
@@ -90,6 +104,17 @@ export class SidebarTreeView {
     this.listContainer.appendChild(frag);
   }
 
+  private nodeMatchesFilter(node: TreeNode): boolean {
+    if (!this.filterQuery) return true;
+    if (
+      node.name.toLowerCase().includes(this.filterQuery) ||
+      node.fullPath.toLowerCase().includes(this.filterQuery)
+    ) {
+      return true;
+    }
+    return node.children.some((c) => this.nodeMatchesFilter(c));
+  }
+
   private renderNode(
     node: TreeNode,
     depth: number,
@@ -97,8 +122,10 @@ export class SidebarTreeView {
     activeFrameId: FrameId,
     out: DocumentFragment,
   ): void {
+    if (!this.nodeMatchesFilter(node)) return;
+
     const isContainer = node.type === 'origin' || node.type === 'folder';
-    const isCollapsed = this.collapsedIds.has(node.id);
+    const isCollapsed = !this.filterQuery && this.collapsedIds.has(node.id);
 
     const row = document.createElement('div');
     row.className = 'le-tree-row';

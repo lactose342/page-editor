@@ -10,11 +10,18 @@ export interface InstrumentResult {
 
 export type ScriptInstrumenter = (
   code: string,
-  meta: { fileName: string; fileId: string; isModule: boolean; frameId: FrameId },
+  meta: {
+    fileName: string;
+    fileId: string;
+    isModule: boolean;
+    frameId: FrameId;
+    traceWrites?: boolean;
+  },
 ) => InstrumentResult;
 
 export interface CompileOptions {
   traceEnabled: boolean;
+  traceWrites?: boolean;
   buildTraceRuntime?: (frameId: FrameId) => string;
   instrumentScript?: ScriptInstrumenter;
 }
@@ -110,6 +117,7 @@ export function compileTarget(
           fileId: f.id,
           isModule: Boolean(f.isModule),
           frameId,
+          traceWrites: options.traceWrites,
         });
         code = res.code;
         if (res.warning) {

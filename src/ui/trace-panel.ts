@@ -3,8 +3,12 @@ import { TraceStore } from '../trace/trace-store';
 
 type TraceSubTab = 'calls' | 'watch' | 'timeline';
 
+const INITIAL_ROW_LIMIT = 300;
+const RENDER_THROTTLE_MS = 200;
+
 export interface TracePanelOptions {
   onToggleCapture: (enabled: boolean) => void;
+  onToggleTraceWrites?: (traceWrites: boolean) => void;
 }
 
 export class TracePanelView {
@@ -13,6 +17,7 @@ export class TracePanelView {
 
   private readonly btnCapture: HTMLButtonElement;
   private readonly btnPause: HTMLButtonElement;
+  private readonly chkVars: HTMLInputElement;
   private readonly filterInput: HTMLInputElement;
   private readonly statusText: HTMLElement;
   private readonly listEl: HTMLElement;
@@ -22,7 +27,11 @@ export class TracePanelView {
   private activeSubTab: TraceSubTab = 'calls';
   private filterQuery = '';
   private captureEnabled = false;
-  private renderScheduled = false;
+  private isVisible = false;
+  private cappedNotice = false;
+  private rowLimit = INITIAL_ROW_LIMIT;
+  private renderTimer: number | null = null;
+  private dirtyWhileHidden = false;
   private jumpCallback?: (fileName: string, line: number, fileId?: string, frameId?: FrameId) => void;
 
   constructor(options: TracePanelOptions) {
@@ -38,6 +47,17 @@ export class TracePanelView {
     this.btnCapture.textContent = 'Trace: OFF';
     this.btnCapture.onclick = () => {
       options.onToggleCapture(!this.captureEnabled);
+    };
+
+    const lblVars = document.createElement('label');
+    lblVars.className = 'le-check';
+    lblVars.title = 'Uncheck for lightweight Calls-only tracing on heavy sites';
+    this.chkVars = document.createElement('input');
+    this.chkVars.type = 'checkbox';
+    this.chkVars.checked = true;
+    lblVars.append(this.chkVars, document.createTextNode('Vars'));
+    this.chkVars.onchange = () => {
+      options.onToggleTraceWrites?.(this.chkVars.checked);
     };
 
     this.btnPause = document.createElement('button');
@@ -71,6 +91,7 @@ export class TracePanelView {
       b.textContent = def.label;
       b.onclick = () => {
         this.activeSubTab = def.id;
+        this.rowLimit = INITIAL_ROW_LIMIT;
         for (const [k, btn] of this.tabButtons.entries()) {
           btn.classList.toggle('is-active', k === def.id);
         }
@@ -86,21 +107,31 @@ export class TracePanelView {
     this.filterInput.placeholder = 'Filter fn / var / file...';
     this.filterInput.oninput = () => {
       this.filterQuery = this.filterInput.value.trim().toLowerCase();
+      this.rowLimit = INITIAL_ROW_LIMIT;
       this.renderNow();
     };
 
-    controls.append(this.btnCapture, this.btnPause, btnClear, subTabsWrap, this.filterInput);
+    controls.append(this.btnCapture, lblVars, this.btnPause, btnClear, subTabsWrap, this.filterInput);
 
     const statusBar = document.createElement('div');
     statusBar.className = 'le-trace-status';
     this.statusText = document.createElement('span');
-    this.statusText.textContent = 'Trace is OFF. Enable Trace to instrument JS and inspect calls & variable writes.';
+    this.statusText.textContent = 'Trace is OFF. Enable Trace to inspect calls & variable changes.';
     statusBar.appendChild(this.statusText);
 
     this.listEl = document.createElement('div');
     this.listEl.className = 'le-trace-list';
 
     this.element.append(controls, statusBar, this.listEl);
+  }
+
+  public setVisible(visible: boolean): void {
+    this.isVisible = visible;
+    this.element.classList.toggle('is-visible', visible);
+    if (visible && this.dirtyWhileHidden) {
+      this.dirtyWhileHidden = false;
+      this.renderNow();
+    }
   }
 
   public setOnJumpToLocation(
@@ -113,27 +144,38 @@ export class TracePanelView {
     this.captureEnabled = enabled;
     this.btnCapture.textContent = enabled ? 'Trace: ON' : 'Trace: OFF';
     this.btnCapture.classList.toggle('le-btn-primary', enabled);
+    if (!enabled) this.cappedNotice = false;
     this.updateStatus();
   }
 
-  public ingest(events: TraceEvent[], throttledCount: number): void {
+  public ingest(events: TraceEvent[], throttledCount: number, capped = false): void {
+    if (capped) this.cappedNotice = true;
     this.store.ingest(events, throttledCount);
+    if (!this.isVisible) {
+      this.dirtyWhileHidden = true;
+      return;
+    }
     this.scheduleRender();
   }
 
   public clear(): void {
     this.store.clear();
     this.collapsedCalls.clear();
+    this.cappedNotice = false;
+    this.rowLimit = INITIAL_ROW_LIMIT;
     this.renderNow();
   }
 
   private scheduleRender(): void {
-    if (this.renderScheduled) return;
-    this.renderScheduled = true;
-    requestAnimationFrame(() => {
-      this.renderScheduled = false;
-      this.renderNow();
-    });
+    if (this.renderTimer !== null) return;
+    this.renderTimer = window.setTimeout(() => {
+      this.renderTimer = null;
+      if (this.isVisible) {
+        this.renderNow();
+      } else {
+        this.dirtyWhileHidden = true;
+      }
+    }, RENDER_THROTTLE_MS);
   }
 
   private updateStatus(): void {
@@ -143,6 +185,7 @@ export class TracePanelView {
       this.store.paused ? 'PAUSED' : '',
       `Events: ${count}/${this.store.maxEvents}`,
       this.store.throttledTotal > 0 ? `Throttled: ${this.store.throttledTotal}` : '',
+      this.cappedNotice ? 'Cap reached (safe-stopped)' : '',
     ].filter(Boolean);
     this.statusText.textContent = parts.join(' | ');
   }
@@ -168,35 +211,68 @@ export class TracePanelView {
     this.updateStatus();
     this.listEl.innerHTML = '';
     const frag = document.createDocumentFragment();
+    let renderedCount = 0;
+    let hasMore = false;
 
     if (this.activeSubTab === 'calls') {
       const roots = this.store.buildCallTree();
+      const state = { count: 0, limit: this.rowLimit, truncated: false };
       for (const root of roots) {
-        this.renderCallNode(root, 0, frag);
+        this.renderCallNode(root, 0, frag, state);
+        if (state.truncated) break;
       }
+      renderedCount = state.count;
+      hasMore = state.truncated;
     } else if (this.activeSubTab === 'watch') {
       const writes = this.store.getWriteEvents();
-      for (const ev of writes) {
+      for (let i = 0; i < writes.length; i++) {
+        const ev = writes[i];
         const hay = `${ev.name || ''} ${ev.file || ''} ${ev.prev || ''} ${ev.next || ''}`;
         if (!this.matchesFilter(hay)) continue;
+        if (renderedCount >= this.rowLimit) {
+          hasMore = true;
+          break;
+        }
         frag.appendChild(this.renderWriteRow(ev));
+        renderedCount++;
       }
     } else {
       const timeline = this.store.getTimelineEvents();
-      for (const ev of timeline) {
+      for (let i = 0; i < timeline.length; i++) {
+        const ev = timeline[i];
         const hay = `${ev.name || ''} ${ev.file || ''} ${ev.prev || ''} ${ev.next || ''} ${(ev.messages || []).join(' ')} ${ev.error || ''}`;
         if (!this.matchesFilter(hay)) continue;
+        if (renderedCount >= this.rowLimit) {
+          hasMore = true;
+          break;
+        }
         frag.appendChild(this.renderTimelineRow(ev));
+        renderedCount++;
       }
     }
 
-    if (frag.childNodes.length === 0) {
+    if (hasMore) {
+      const moreWrap = document.createElement('div');
+      moreWrap.style.padding = '8px 12px';
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'le-btn';
+      moreBtn.textContent = `Show more (+${INITIAL_ROW_LIMIT} rows)`;
+      moreBtn.onclick = () => {
+        this.rowLimit += INITIAL_ROW_LIMIT;
+        this.renderNow();
+      };
+      moreWrap.appendChild(moreBtn);
+      frag.appendChild(moreWrap);
+    }
+
+    if (renderedCount === 0) {
       const empty = document.createElement('div');
       empty.style.padding = '16px 12px';
       empty.style.color = '#64748b';
       empty.textContent = this.captureEnabled
         ? 'No trace events matched yet. Interact with the preview or click Run.'
-        : 'Click "Trace: OFF" above to enable AST instrumentation and capture function calls & variable changes.';
+        : 'Click "Trace: OFF" above to enable AST instrumentation. On heavy sites, uncheck "Vars" for Calls-only mode.';
       frag.appendChild(empty);
     }
 
@@ -210,9 +286,19 @@ export class TracePanelView {
     return node.children.some((c) => this.nodeMatchesSubtree(c));
   }
 
-  private renderCallNode(node: TraceCallNode, depth: number, out: DocumentFragment): void {
+  private renderCallNode(
+    node: TraceCallNode,
+    depth: number,
+    out: DocumentFragment,
+    state: { count: number; limit: number; truncated: boolean },
+  ): void {
+    if (state.count >= state.limit) {
+      state.truncated = true;
+      return;
+    }
     if (!this.nodeMatchesSubtree(node)) return;
 
+    state.count++;
     const key = `${node.frameId}:${node.callId}`;
     const hasChildren = node.children.length > 0;
     const isCollapsed = this.collapsedCalls.has(key);
@@ -222,7 +308,7 @@ export class TracePanelView {
 
     const main = document.createElement('div');
     main.className = 'le-trace-main';
-    main.style.paddingLeft = `${depth * 14}px`;
+    main.style.paddingLeft = `${Math.min(depth, 12) * 14}px`;
 
     const toggle = document.createElement('span');
     toggle.className = 'le-trace-toggle';
@@ -267,7 +353,8 @@ export class TracePanelView {
 
     if (hasChildren && !isCollapsed) {
       for (const child of node.children) {
-        this.renderCallNode(child, depth + 1, out);
+        this.renderCallNode(child, depth + 1, out, state);
+        if (state.truncated) break;
       }
     }
   }
@@ -342,7 +429,6 @@ export class TracePanelView {
       return row;
     }
 
-    // enter
     const fnSpan = document.createElement('span');
     fnSpan.className = 'le-trace-fn';
     fnSpan.textContent = `[${ev.name || 'fn'}]`;
