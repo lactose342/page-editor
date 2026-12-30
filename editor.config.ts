@@ -6,7 +6,7 @@ export const EDITOR_CONFIG = {
   /** Default external URL loaded by dist/bookmarklet.txt */
   editorScriptUrl:
     (typeof process !== 'undefined' && process.env?.VITE_EDITOR_URL) ||
-    'https://YOUR_HOST/live-editor.js',
+    'https://lactose342.github.io/page-editor/live-editor.js',
 
   /** Bookmarklet constraints (Android Chrome sync safe) */
   bookmarkletMaxChars: 3500,
