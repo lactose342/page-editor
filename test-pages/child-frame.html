@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>Child Frame</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      margin: 0;
+      padding: 12px;
+      background: #ecfeff;
+      color: #164e63;
+    }
+    .child-box {
+      padding: 10px;
+      border: 2px dashed #0891b2;
+      border-radius: 6px;
+      margin-bottom: 10px;
+    }
+    iframe {
+      width: 100%;
+      height: 120px;
+      border: 2px solid #0284c7;
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="child-box">
+    <strong>Child iframe (Level 1)</strong>
+    <span id="child-counter">Count: 0</span>
+    <button id="child-inc">+1</button>
+  </div>
+  <iframe id="grandchildFrame" src="./grandchild-frame.html"></iframe>
+  <script>
+    let childCount = 0;
+    document.getElementById('child-inc').addEventListener('click', () => {
+      childCount += 1;
+      document.getElementById('child-counter').textContent = 'Count: ' + childCount;
+    });
+  </script>
+</body>
+</html>

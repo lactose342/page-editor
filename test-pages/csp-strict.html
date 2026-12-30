@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none';" />
+  <title>Strict CSP Fallback Test</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      padding: 24px;
+      background: #18181b;
+      color: #f4f4f5;
+    }
+    .hero {
+      padding: 16px;
+      border-radius: 10px;
+      background: #27272a;
+      border: 1px solid #3f3f46;
+    }
+    .accent {
+      color: #38bdf8;
+    }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1 class="accent">Strict CSP Test Page</h1>
+    <p>このページは <code>script-src 'unsafe-inline'</code>（外部ホスト禁止）および <code>frame-src 'none'</code> を設定しています。</p>
+    <p><code>dist/bookmarklet.txt</code> のブックマークレットを実行すると、外部ロードが CSP ブロックされたことを即座に検知して内蔵簡易版エディタが起動し、さらに <code>srcdoc</code> 制限時は Direct CSS モードへフォールバックします。</p>
+  </div>
+</body>
+</html>

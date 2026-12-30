@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>Grandchild Frame</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      margin: 0;
+      padding: 10px;
+      background: #fefce8;
+      color: #713f12;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 8px;
+      border-radius: 4px;
+      background: #facc15;
+      color: #422006;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+  <div class="badge" id="gc-badge">Grandchild iframe (Level 2)</div>
+  <p>ここを編集したあと Top へ戻っても、この変更が再帰 srcdoc で維持されます。</p>
+</body>
+</html>

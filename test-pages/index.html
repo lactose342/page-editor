@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Web Live Editor - Integration Test Page</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      margin: 0;
+      padding: 20px;
+      background: #0f172a;
+      color: #e2e8f0;
+      line-height: 1.6;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    h1, h2 { margin-top: 0; color: #38bdf8; }
+    button {
+      background: #0284c7;
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 14px;
+      cursor: pointer;
+      margin-right: 8px;
+      margin-bottom: 8px;
+    }
+    button.warn { background: #b45309; }
+    iframe {
+      width: 100%;
+      border: 2px solid #38bdf8;
+      border-radius: 8px;
+      background: #fff;
+    }
+    .lock-active {
+      overflow: hidden !important;
+      touch-action: none !important;
+      user-select: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Web Live Editor 結合テストページ</h1>
+    <p>ネスト iframe、1行ミニファイJS、ES Module + async/await + class継承、アプリ側の強力なスクロール/タッチロック貫通をまとめて検証できます。</p>
+    <div>
+      <button id="btn-launch">Launch Full Editor (dist/live-editor.js)</button>
+      <button id="btn-toggle-lock" class="warn">Toggle App Scroll/Touch Lock: OFF</button>
+      <button id="btn-run-sample">Run Minified &amp; Module Sample</button>
+      <a href="./csp-strict.html" style="color:#7dd3fc;">Open Strict CSP Fallback Test &rarr;</a>
+    </div>
+    <pre id="output" style="background:#020617;padding:10px;border-radius:6px;overflow:auto;">Ready.</pre>
+  </div>
+
+  <div class="card">
+    <h2>Same-Origin Nested iframe (Child &gt; Grandchild)</h2>
+    <iframe id="childFrame" src="./child-frame.html" height="260"></iframe>
+  </div>
+
+  <div class="card">
+    <h2>Cross-Origin iframe (Read-only Detection Test)</h2>
+    <iframe id="crossFrame" src="https://example.com" height="120"></iframe>
+  </div>
+
+  <script src="./minified-sample.js"></script>
+  <script type="module" src="./module-sample.js"></script>
+  <script>
+    // Simulates a web app / canvas game that blocks scroll & touch globally via capture listeners
+    let lockEnabled = false;
+    const blockAll = (e) => {
+      e.preventDefault();
+    };
+    document.getElementById('btn-toggle-lock').addEventListener('click', (e) => {
+      lockEnabled = !lockEnabled;
+      document.documentElement.classList.toggle('lock-active', lockEnabled);
+      document.body.classList.toggle('lock-active', lockEnabled);
+      const events = ['touchmove', 'wheel', 'selectstart'];
+      events.forEach((ev) => {
+        if (lockEnabled) {
+          window.addEventListener(ev, blockAll, { capture: true, passive: false });
+        } else {
+          window.removeEventListener(ev, blockAll, { capture: true });
+        }
+      });
+      e.target.textContent = 'Toggle App Scroll/Touch Lock: ' + (lockEnabled ? 'ON (capture preventDefault)' : 'OFF');
+    });
+
+    document.getElementById('btn-launch').addEventListener('click', () => {
+      const s = document.createElement('script');
+      s.src = '../dist/live-editor.js';
+      document.head.appendChild(s);
+    });
+
+    document.getElementById('btn-run-sample').addEventListener('click', async () => {
+      const out = document.getElementById('output');
+      const calcResult = window.runMinifiedDemo ? window.runMinifiedDemo(5) : null;
+      const modResult = window.runModuleDemo ? await window.runModuleDemo('Antigravity') : null;
+      console.log('Demo executed:', { calcResult, modResult });
+      out.textContent = JSON.stringify({ calcResult, modResult }, null, 2);
+    });
+  </script>
+</body>
+</html>
